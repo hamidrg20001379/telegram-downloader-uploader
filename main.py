@@ -185,6 +185,22 @@ pending_upload_text_options = {}
 SEARCH_ROOT = "/content/drive/MyDrive/Downs"
 
 
+def parse_selection_command(command_text):
+    normalized = command_text.strip().lower()
+    match = re.fullmatch(r"(\d+)(d?)", normalized)
+    if not match:
+        return None, False
+    selected_index = int(match.group(1)) - 1
+    delete_after_upload = match.group(2) == "d"
+    return selected_index, delete_after_upload
+
+
+def delete_local_file(file_path):
+    with open(file_path, "wb") as file_handle:
+        file_handle.truncate(0)
+    os.remove(file_path)
+
+
 async def set_progress(filename, message, received, total):
     global lastUpdate
     global updateFrequency
@@ -346,8 +362,8 @@ with TelegramClient(getSession(), api_id, api_hash,
                         await event.reply("File selection cancelled.")
                         return
 
-                    if command.isdigit():
-                        selected_index = int(command) - 1
+                    selected_index, delete_after_upload = parse_selection_command(command)
+                    if selected_index is not None:
                         if 0 <= selected_index < len(pending_text_options):
                             relative_path, selected_path = pending_text_options[selected_index]
                             if path.exists(selected_path):
@@ -357,14 +373,20 @@ with TelegramClient(getSession(), api_id, api_hash,
                                     selected_path,
                                     caption="Requested upload: {0}".format(path.basename(selected_path))
                                 )
+                                if delete_after_upload:
+                                    delete_local_file(selected_path)
+                                    await event.reply(
+                                        "Uploaded and deleted local file: {0}".format(relative_path)
+                                    )
+                                else:
+                                    await event.reply("Uploaded: {0}".format(relative_path))
                                 pending_upload_text_options.pop(chat_key, None)
-                                await event.reply("Uploaded: {0}".format(relative_path))
                             else:
                                 await event.reply("Selected file no longer exists. Please search again.")
                                 pending_upload_text_options.pop(chat_key, None)
                             return
                         await event.reply(
-                            "Invalid selection number. Reply with 1-{0}, or send 'cancel'.".format(
+                            "Invalid selection number. Reply with 1-{0}, 1d-{0}d, or send 'cancel'.".format(
                                 len(pending_text_options)
                             )
                         )
@@ -410,7 +432,9 @@ with TelegramClient(getSession(), api_id, api_hash,
                         )
                         output = (
                             "Select a file to upload to Telegram:\n\n{0}\n\n"
-                            "Tap a button or reply with the number. Send 'cancel' to cancel."
+                            "Tap a button or reply with the number (for example 1). "
+                            "Reply with '<number>d' (for example 1d) to upload and then delete the local file. "
+                            "Send 'cancel' to cancel."
                         ).format(numbered_options)
                         await event.reply(output, buttons=buttons)
                         return
