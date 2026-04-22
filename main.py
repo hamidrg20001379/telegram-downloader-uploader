@@ -181,6 +181,7 @@ def getFilename(event: events.NewMessage.Event):
 
 in_progress = {}
 pending_upload_options = {}
+pending_upload_text_options = {}
 SEARCH_ROOT = "/content/drive/MyDrive/Downs"
 
 
@@ -315,9 +316,11 @@ with TelegramClient(getSession(), api_id, api_hash,
             await client.send_file(peerChannel, selected_path, caption="Requested upload: {0}".format(selected_name))
             await event.edit("Uploaded: {0}".format(selected_name))
             pending_upload_options.pop(token, None)
+            pending_upload_text_options.pop(event.chat_id, None)
         elif data.startswith("uploadcancel:"):
             _, token = data.split(":", 1)
             pending_upload_options.pop(token, None)
+            pending_upload_text_options.pop(event.chat_id, None)
             await event.answer("Upload selection cancelled")
             await event.edit("File upload selection cancelled.")
 
@@ -334,6 +337,38 @@ with TelegramClient(getSession(), api_id, api_hash,
                 command_raw = event.message.message.strip()
                 command = command_raw.lower()
                 output = "Unknown command"
+                chat_key = event.chat_id
+
+                pending_text_options = pending_upload_text_options.get(chat_key, [])
+                if pending_text_options:
+                    if command == "cancel":
+                        pending_upload_text_options.pop(chat_key, None)
+                        await event.reply("File selection cancelled.")
+                        return
+
+                    if command.isdigit():
+                        selected_index = int(command) - 1
+                        if 0 <= selected_index < len(pending_text_options):
+                            relative_path, selected_path = pending_text_options[selected_index]
+                            if path.exists(selected_path):
+                                await event.reply("Uploading {0} ...".format(path.basename(selected_path)))
+                                await client.send_file(
+                                    peerChannel,
+                                    selected_path,
+                                    caption="Requested upload: {0}".format(path.basename(selected_path))
+                                )
+                                pending_upload_text_options.pop(chat_key, None)
+                                await event.reply("Uploaded: {0}".format(relative_path))
+                            else:
+                                await event.reply("Selected file no longer exists. Please search again.")
+                                pending_upload_text_options.pop(chat_key, None)
+                            return
+                        await event.reply(
+                            "Invalid selection number. Reply with 1-{0}, or send 'cancel'.".format(
+                                len(pending_text_options)
+                            )
+                        )
+                        return
 
                 if command == "list":
                     output = subprocess.run(["ls -l " + downloadFolder], shell=True, stdout=subprocess.PIPE,
@@ -364,12 +399,19 @@ with TelegramClient(getSession(), api_id, api_hash,
                     if matching_files:
                         selection_token = getRandomId(8)
                         pending_upload_options[selection_token] = matching_files
+                        pending_upload_text_options[chat_key] = matching_files
                         buttons = [
                             [Button.inline(relative_path[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
                             for index, (relative_path, _) in enumerate(matching_files)
                         ]
                         buttons.append([Button.inline("Cancel", "uploadcancel:{0}".format(selection_token).encode())])
-                        output = "Select a file to upload to Telegram:"
+                        numbered_options = "\n".join(
+                            ["{0}. {1}".format(index + 1, relative_path) for index, (relative_path, _) in enumerate(matching_files)]
+                        )
+                        output = (
+                            "Select a file to upload to Telegram:\n\n{0}\n\n"
+                            "Tap a button or reply with the number. Send 'cancel' to cancel."
+                        ).format(numbered_options)
                         await event.reply(output, buttons=buttons)
                         return
 
