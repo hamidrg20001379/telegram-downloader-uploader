@@ -181,6 +181,7 @@ def getFilename(event: events.NewMessage.Event):
 
 in_progress = {}
 pending_upload_options = {}
+SEARCH_ROOT = "/content/drive/MyDrive/Downs"
 
 
 async def set_progress(filename, message, received, total):
@@ -210,24 +211,27 @@ def find_matching_files(query, limit=10):
         return []
 
     try:
-        files = [
-            file_name for file_name in os.listdir(downloadFolder)
-            if path.isfile(path.join(downloadFolder, file_name))
-        ]
+        matches = []
+        for root, _, files in os.walk(SEARCH_ROOT):
+            for file_name in files:
+                if query_normalized in file_name.lower():
+                    full_path = path.join(root, file_name)
+                    relative_path = path.relpath(full_path, SEARCH_ROOT)
+                    matches.append((relative_path, full_path))
+                    if len(matches) >= limit:
+                        return sorted(matches, key=lambda item: item[0].lower())
     except Exception:
         return []
 
-    matches = [
-        file_name for file_name in files
-        if query_normalized in file_name.lower()
-    ]
-    matches.sort()
+    matches.sort(key=lambda item: item[0].lower())
     return matches[:limit]
 
 
 def build_help_text(query=None):
     base = "Available commands: list, status, clean, /endlist."
-    filename_hint = "To upload an existing downloaded file, send part of its filename."
+    filename_hint = "To upload an existing downloaded file, send part of its filename (searched under {0}).".format(
+        SEARCH_ROOT
+    )
     media_hint = "To send a new file for download, attach it as a document/photo in Telegram (paperclip icon)."
     if query:
         return "No local file matches for '{0}'. {1} {2}".format(query, filename_hint, media_hint)
@@ -296,20 +300,20 @@ with TelegramClient(getSession(), api_id, api_hash,
                 return
 
             try:
-                selected_file = options[int(selected_index)]
+                _, selected_path = options[int(selected_index)]
             except (ValueError, IndexError):
                 await event.answer("Invalid file selection.", alert=True)
                 return
 
-            selected_path = path.join(downloadFolder, selected_file)
             if not path.exists(selected_path):
                 await event.answer("Selected file no longer exists.", alert=True)
                 return
 
             await event.answer("Uploading selected file")
-            await event.edit("Uploading {0} ...".format(selected_file))
-            await client.send_file(peerChannel, selected_path, caption="Requested upload: {0}".format(selected_file))
-            await event.edit("Uploaded: {0}".format(selected_file))
+            selected_name = path.basename(selected_path)
+            await event.edit("Uploading {0} ...".format(selected_name))
+            await client.send_file(peerChannel, selected_path, caption="Requested upload: {0}".format(selected_name))
+            await event.edit("Uploaded: {0}".format(selected_name))
             pending_upload_options.pop(token, None)
         elif data.startswith("uploadcancel:"):
             _, token = data.split(":", 1)
@@ -361,8 +365,8 @@ with TelegramClient(getSession(), api_id, api_hash,
                         selection_token = getRandomId(8)
                         pending_upload_options[selection_token] = matching_files
                         buttons = [
-                            [Button.inline(file_name[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
-                            for index, file_name in enumerate(matching_files)
+                            [Button.inline(relative_path[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
+                            for index, (relative_path, _) in enumerate(matching_files)
                         ]
                         buttons.append([Button.inline("Cancel", "uploadcancel:{0}".format(selection_token).encode())])
                         output = "Select a file to upload to Telegram:"
