@@ -225,6 +225,15 @@ def find_matching_files(query, limit=10):
     return matches[:limit]
 
 
+def build_help_text(query=None):
+    base = "Available commands: list, status, clean, /endlist."
+    filename_hint = "To upload an existing downloaded file, send part of its filename."
+    media_hint = "To send a new file for download, attach it as a document/photo in Telegram (paperclip icon)."
+    if query:
+        return "No local file matches for '{0}'. {1} {2}".format(query, filename_hint, media_hint)
+    return "{0} {1} {2}".format(base, filename_hint, media_hint)
+
+
 with TelegramClient(getSession(), api_id, api_hash,
                     proxy=proxy).start() as client:
     saveSession(client.session)
@@ -367,7 +376,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                          Button.inline("Clean Temp", b"clean")]
                     ]
 
-                    output = "Available commands: list, status, clean, /endlist, or send part of a filename to upload a matching file"
+                    output = build_help_text(command_raw)
                     await event.reply(output, buttons=buttons)
                     return
 
