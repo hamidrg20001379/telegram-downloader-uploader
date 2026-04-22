@@ -180,6 +180,7 @@ def getFilename(event: events.NewMessage.Event):
 
 
 in_progress = {}
+pending_upload_options = {}
 
 
 async def set_progress(filename, message, received, total):
@@ -201,6 +202,27 @@ async def set_progress(filename, message, received, total):
     if (currentTime - lastUpdate) > updateFrequency:
         await log_reply(message, progress_message)
         lastUpdate = currentTime
+
+
+def find_matching_files(query, limit=10):
+    query_normalized = query.strip().lower()
+    if not query_normalized:
+        return []
+
+    try:
+        files = [
+            file_name for file_name in os.listdir(downloadFolder)
+            if path.isfile(path.join(downloadFolder, file_name))
+        ]
+    except Exception:
+        return []
+
+    matches = [
+        file_name for file_name in files
+        if query_normalized in file_name.lower()
+    ]
+    matches.sort()
+    return matches[:limit]
 
 
 with TelegramClient(getSession(), api_id, api_hash,
@@ -257,6 +279,34 @@ with TelegramClient(getSession(), api_id, api_hash,
                                                                                                      errors='ignore')
             await event.answer("Cleaning temporary files")
             await event.edit(output)
+        elif data.startswith("uploadsel:"):
+            _, token, selected_index = data.split(":", 2)
+            options = pending_upload_options.get(token)
+            if not options:
+                await event.answer("This selection expired. Please search again.", alert=True)
+                return
+
+            try:
+                selected_file = options[int(selected_index)]
+            except (ValueError, IndexError):
+                await event.answer("Invalid file selection.", alert=True)
+                return
+
+            selected_path = path.join(downloadFolder, selected_file)
+            if not path.exists(selected_path):
+                await event.answer("Selected file no longer exists.", alert=True)
+                return
+
+            await event.answer("Uploading selected file")
+            await event.edit("Uploading {0} ...".format(selected_file))
+            await client.send_file(peerChannel, selected_path, caption="Requested upload: {0}".format(selected_file))
+            await event.edit("Uploaded: {0}".format(selected_file))
+            pending_upload_options.pop(token, None)
+        elif data.startswith("uploadcancel:"):
+            _, token = data.split(":", 1)
+            pending_upload_options.pop(token, None)
+            await event.answer("Upload selection cancelled")
+            await event.edit("File upload selection cancelled.")
 
 
     @client.on(events.NewMessage())
@@ -268,8 +318,8 @@ with TelegramClient(getSession(), api_id, api_hash,
 
         try:
             if not event.media and event.message:
-                command = event.message.message
-                command = command.lower()
+                command_raw = event.message.message.strip()
+                command = command_raw.lower()
                 output = "Unknown command"
 
                 if command == "list":
@@ -297,6 +347,19 @@ with TelegramClient(getSession(), api_id, api_hash,
                     if queue.empty() and not in_progress:
                         shutdown_event.set()
                 else:
+                    matching_files = find_matching_files(command_raw)
+                    if matching_files:
+                        selection_token = getRandomId(8)
+                        pending_upload_options[selection_token] = matching_files
+                        buttons = [
+                            [Button.inline(file_name[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
+                            for index, file_name in enumerate(matching_files)
+                        ]
+                        buttons.append([Button.inline("Cancel", "uploadcancel:{0}".format(selection_token).encode())])
+                        output = "Select a file to upload to Telegram:"
+                        await event.reply(output, buttons=buttons)
+                        return
+
                     # Create buttons for the help message
                     buttons = [
                         [Button.inline("End List", b"endlist")],
@@ -304,7 +367,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                          Button.inline("Clean Temp", b"clean")]
                     ]
 
-                    output = "Available commands: Click buttons below or type list, status, clean, /endlist"
+                    output = "Available commands: list, status, clean, /endlist, or send part of a filename to upload a matching file"
                     await event.reply(output, buttons=buttons)
                     return
 
