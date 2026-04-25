@@ -120,7 +120,7 @@ async def sendHelloMessage(client, peerChannel):
     buttons = [
         [Button.inline("End List", b"endlist")],
         [Button.inline("Status", b"status"), Button.inline("List Files", b"list"),
-         Button.inline("Clean Temp", b"clean")]
+         Button.inline("Latest Files", b"latest"), Button.inline("Clean Temp", b"clean")]
     ]
 
     await client.send_message(entity, "Telegram Download Daemon " + TDD_VERSION + " using Telethon " + __version__)
@@ -187,12 +187,18 @@ SEARCH_ROOT = "/content/drive/MyDrive/Downs"
 
 def parse_selection_command(command_text):
     normalized = command_text.strip().lower()
-    match = re.fullmatch(r"(\d+)(d?)", normalized)
+    match = re.fullmatch(r"(\d+)(d|x)?", normalized)
     if not match:
-        return None, False
+        return None, None
     selected_index = int(match.group(1)) - 1
-    delete_after_upload = match.group(2) == "d"
-    return selected_index, delete_after_upload
+    suffix = match.group(2)
+    if suffix == "d":
+        action = "upload_and_delete"
+    elif suffix == "x":
+        action = "delete_only"
+    else:
+        action = "upload_only"
+    return selected_index, action
 
 
 def delete_local_file(file_path):
@@ -244,8 +250,24 @@ def find_matching_files(query, limit=10):
     return matches[:limit]
 
 
+def get_latest_files(limit=10):
+    try:
+        latest = []
+        for root, _, files in os.walk(SEARCH_ROOT):
+            for file_name in files:
+                full_path = path.join(root, file_name)
+                relative_path = path.relpath(full_path, SEARCH_ROOT)
+                modified_ts = path.getmtime(full_path)
+                latest.append((relative_path, full_path, modified_ts))
+
+        latest.sort(key=lambda item: item[2], reverse=True)
+        return latest[:limit]
+    except Exception:
+        return []
+
+
 def build_help_text(query=None):
-    base = "Available commands: list, status, clean, /endlist."
+    base = "Available commands: list, latest, status, clean, /endlist."
     filename_hint = "To upload an existing downloaded file, send part of its filename (searched under {0}).".format(
         SEARCH_ROOT
     )
@@ -300,6 +322,25 @@ with TelegramClient(getSession(), api_id, api_hash,
             output = subprocess.run(["ls -l " + downloadFolder], shell=True, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT).stdout.decode('utf-8')
             await event.answer("Retrieving file list")
+            await event.edit(output)
+
+        elif data == "latest":
+            latest_files = get_latest_files()
+            if latest_files:
+                output = "Latest files in {0} (by modified time):\n\n".format(SEARCH_ROOT)
+                output += "\n".join(
+                    [
+                        "{0}. {1} ({2})".format(
+                            index + 1,
+                            relative_path,
+                            datetime.datetime.fromtimestamp(modified_ts).strftime("%Y-%m-%d %H:%M:%S"),
+                        )
+                        for index, (relative_path, _, modified_ts) in enumerate(latest_files)
+                    ]
+                )
+            else:
+                output = "No files found in {0}.".format(SEARCH_ROOT)
+            await event.answer("Retrieving latest files")
             await event.edit(output)
 
         elif data == "clean":
@@ -362,31 +403,35 @@ with TelegramClient(getSession(), api_id, api_hash,
                         await event.reply("File selection cancelled.")
                         return
 
-                    selected_index, delete_after_upload = parse_selection_command(command)
+                    selected_index, selection_action = parse_selection_command(command)
                     if selected_index is not None:
                         if 0 <= selected_index < len(pending_text_options):
                             relative_path, selected_path = pending_text_options[selected_index]
                             if path.exists(selected_path):
-                                await event.reply("Uploading {0} ...".format(path.basename(selected_path)))
-                                await client.send_file(
-                                    peerChannel,
-                                    selected_path,
-                                    caption="Requested upload: {0}".format(path.basename(selected_path))
-                                )
-                                if delete_after_upload:
+                                if selection_action == "delete_only":
                                     delete_local_file(selected_path)
-                                    await event.reply(
-                                        "Uploaded and deleted local file: {0}".format(relative_path)
-                                    )
+                                    await event.reply("Deleted local file: {0}".format(relative_path))
                                 else:
-                                    await event.reply("Uploaded: {0}".format(relative_path))
+                                    await event.reply("Uploading {0} ...".format(path.basename(selected_path)))
+                                    await client.send_file(
+                                        peerChannel,
+                                        selected_path,
+                                        caption="Requested upload: {0}".format(path.basename(selected_path))
+                                    )
+                                    if selection_action == "upload_and_delete":
+                                        delete_local_file(selected_path)
+                                        await event.reply(
+                                            "Uploaded and deleted local file: {0}".format(relative_path)
+                                        )
+                                    else:
+                                        await event.reply("Uploaded: {0}".format(relative_path))
                                 pending_upload_text_options.pop(chat_key, None)
                             else:
                                 await event.reply("Selected file no longer exists. Please search again.")
                                 pending_upload_text_options.pop(chat_key, None)
                             return
                         await event.reply(
-                            "Invalid selection number. Reply with 1-{0}, 1d-{0}d, or send 'cancel'.".format(
+                            "Invalid selection number. Reply with 1-{0}, 1d-{0}d, 1x-{0}x, or send 'cancel'.".format(
                                 len(pending_text_options)
                             )
                         )
@@ -416,6 +461,22 @@ with TelegramClient(getSession(), api_id, api_hash,
                     # Check if queue is already empty to trigger shutdown
                     if queue.empty() and not in_progress:
                         shutdown_event.set()
+                elif command == "latest":
+                    latest_files = get_latest_files()
+                    if latest_files:
+                        output = "Latest files in {0} (by modified time):\n\n".format(SEARCH_ROOT)
+                        output += "\n".join(
+                            [
+                                "{0}. {1} ({2})".format(
+                                    index + 1,
+                                    relative_path,
+                                    datetime.datetime.fromtimestamp(modified_ts).strftime("%Y-%m-%d %H:%M:%S"),
+                                )
+                                for index, (relative_path, _, modified_ts) in enumerate(latest_files)
+                            ]
+                        )
+                    else:
+                        output = "No files found in {0}.".format(SEARCH_ROOT)
                 else:
                     matching_files = find_matching_files(command_raw)
                     if matching_files:
@@ -433,7 +494,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                         output = (
                             "Select a file to upload to Telegram:\n\n{0}\n\n"
                             "Tap a button or reply with the number (for example 1). "
-                            "Reply with '<number>d' (for example 1d) to upload and then delete the local file. "
+                            "Reply with '<number>d' (for example 1d) to upload and then delete the local file. Reply with '<number>x' (for example 1x) to delete the local file without uploading. "
                             "Send 'cancel' to cancel."
                         ).format(numbered_options)
                         await event.reply(output, buttons=buttons)
@@ -443,7 +504,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                     buttons = [
                         [Button.inline("End List", b"endlist")],
                         [Button.inline("Status", b"status"), Button.inline("List Files", b"list"),
-                         Button.inline("Clean Temp", b"clean")]
+                         Button.inline("Latest Files", b"latest"), Button.inline("Clean Temp", b"clean")]
                     ]
 
                     output = build_help_text(command_raw)
