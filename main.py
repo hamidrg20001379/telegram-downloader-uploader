@@ -224,7 +224,7 @@ def delete_local_file(file_path):
 
 
 def build_zip_path(base_folder):
-    zip_name = "selected_{0}.zip".format(datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S"))
+    zip_name = "selected_{0}.zip".format(datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S"))
     return path.join(base_folder, zip_name)
 
 
