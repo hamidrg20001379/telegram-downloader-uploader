@@ -188,17 +188,25 @@ SEARCH_ROOT = "/content/drive/MyDrive/Downs"
 
 def parse_selection_command(command_text):
     normalized = command_text.strip().lower().replace(" ", "")
-    match = re.fullmatch(r"(\d+(?:,\d+)*)([dzx]{0,3})", normalized)
+    match = re.fullmatch(r"(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)((?:[dzx]){0,3})", normalized)
     if not match:
         return None, None
 
     raw_indexes = match.group(1).split(",")
     selected_indexes = []
     for raw_index in raw_indexes:
-        selected_index = int(raw_index) - 1
-        if selected_index < 0:
-            return None, None
-        selected_indexes.append(selected_index)
+        if "-" in raw_index:
+            start_text, end_text = raw_index.split("-", 1)
+            start_value = int(start_text)
+            end_value = int(end_text)
+            if start_value <= 0 or end_value <= 0 or end_value < start_value:
+                return None, None
+            selected_indexes.extend(range(start_value - 1, end_value))
+        else:
+            selected_index = int(raw_index) - 1
+            if selected_index < 0:
+                return None, None
+            selected_indexes.append(selected_index)
 
     selected_indexes = list(dict.fromkeys(selected_indexes))
 
@@ -298,20 +306,23 @@ def build_help_text(query=None):
     return "{0} {1} {2}".format(base, filename_hint, media_hint)
 
 
-def build_selection_prompt(options, include_buttons_hint=True):
-    numbered_options = "\n".join(
-        ["{0}. {1}".format(index + 1, relative_path) for index, (relative_path, _) in enumerate(options)]
-    )
-    prompt = (
-        "Select file(s):\n\n{0}\n\n"
+def build_selection_prompt(options, include_buttons_hint=True, include_option_list=True):
+    prompt = "Select file(s):\n\n"
+    if include_option_list:
+        numbered_options = "\n".join(
+            ["{0}. {1}".format(index + 1, relative_path) for index, (relative_path, _) in enumerate(options)]
+        )
+        prompt += "{0}\n\n".format(numbered_options)
+    prompt += (
         "Reply with a number like 1 to upload one file, or multiple like 1,2,3.\n"
+        "Ranges are supported, for example: 1-6,8-12.\n"
         "Add suffixes:\n"
         "- d => upload and then delete local files (example: 1d, 1,2d)\n"
         "- x => delete local files without uploading (example: 1x, 1,2x)\n"
         "- z => zip selected files and upload the zip (example: 1,2,3z)\n"
         "- dz => zip selected files, upload zip, then delete originals (example: 1,2,3dz)\n"
         "Send 'cancel' to cancel."
-    ).format(numbered_options)
+    )
     if include_buttons_hint:
         prompt = "Tap a button for single-file upload, or use text commands.\n\n" + prompt
     return prompt
@@ -387,7 +398,11 @@ with TelegramClient(getSession(), api_id, api_hash,
                         for index, (relative_path, _, modified_ts) in enumerate(latest_files)
                     ]
                 )
-                output += "\n\n" + build_selection_prompt(latest_options, include_buttons_hint=False)
+                output += "\n\n" + build_selection_prompt(
+                    latest_options,
+                    include_buttons_hint=False,
+                    include_option_list=False
+                )
                 await event.answer("Retrieving latest files")
                 await event.edit(output, buttons=buttons)
                 return
@@ -574,7 +589,11 @@ with TelegramClient(getSession(), api_id, api_hash,
                                 for index, (relative_path, _, modified_ts) in enumerate(latest_files)
                             ]
                         )
-                        output += "\n\n" + build_selection_prompt(latest_options, include_buttons_hint=False)
+                        output += "\n\n" + build_selection_prompt(
+                            latest_options,
+                            include_buttons_hint=False,
+                            include_option_list=False
+                        )
                         await event.reply(output, buttons=buttons)
                         return
                     else:
