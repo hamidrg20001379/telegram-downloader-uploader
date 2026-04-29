@@ -514,6 +514,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                                 zip_path,
                                 caption="Requested zip upload: {0}".format(path.basename(zip_path))
                             )
+                            os.truncate(zip_path,0)
                             os.remove(zip_path)
 
                             if selection_action["delete"]:
