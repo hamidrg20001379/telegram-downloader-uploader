@@ -33,6 +33,8 @@ import argparse
 import asyncio
 
 TDD_VERSION = "1.14"  # Updated version number
+ZIP_UPLOAD_LIMIT_BYTES = int(1.8 * 1024 * 1024 * 1024)
+ZIP_SPLIT_SAFETY_BYTES = 10 * 1024 * 1024
 
 TELEGRAM_DAEMON_API_ID = getenv("TELEGRAM_DAEMON_API_ID")
 TELEGRAM_DAEMON_API_HASH = getenv("TELEGRAM_DAEMON_API_HASH")
@@ -117,17 +119,12 @@ async def sendHelloMessage(client, peerChannel):
     entity = await client.get_entity(peerChannel)
     print("Telegram Download Daemon " + TDD_VERSION + " using Telethon " + __version__)
 
-    # Create buttons
-    buttons = [
-        [Button.inline("End List", b"endlist")],
-        [Button.inline("Status", b"status"), Button.inline("List Files", b"list"),
-         Button.inline("Latest Files", b"latest"), Button.inline("Clean Temp", b"clean")]
-    ]
+    buttons = build_main_buttons()
 
     await client.send_message(entity, "Telegram Download Daemon " + TDD_VERSION + " using Telethon " + __version__)
     await client.send_message(
         entity,
-        "Hi! Ready for your files! Click 'End List' button when you're done adding files.",
+        "👋 Ready for your files. Use the buttons below for quick actions, or send a filename search.",
         buttons=buttons
     )
 
@@ -231,9 +228,104 @@ def delete_local_file(file_path):
     os.remove(file_path)
 
 
-def build_zip_path(base_folder):
-    zip_name = "selected_{0}.zip".format(datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S"))
-    return path.join(base_folder, zip_name)
+def build_main_buttons():
+    return [
+        [Button.inline("📊 Status", b"status"), Button.inline("🕘 Latest Files", b"latest")],
+        [Button.inline("📁 List Downloads", b"list"), Button.inline("🧹 Clean Temp", b"clean")],
+        [Button.inline("✅ End List / Finish", b"endlist")],
+    ]
+
+
+def format_size(size):
+    units = ["B", "KB", "MB", "GB", "TB"]
+    value = float(size)
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            if unit == "B":
+                return "{0} {1}".format(int(value), unit)
+            return "{0:.2f} {1}".format(value, unit)
+        value /= 1024
+
+
+def get_file_size(file_path):
+    try:
+        return path.getsize(file_path)
+    except OSError:
+        return 0
+
+
+def get_missing_files(selected_files):
+    return [relative_path for relative_path, file_path in selected_files if not path.exists(file_path)]
+
+
+def build_selection_buttons(selection_token, options):
+    buttons = []
+    for index, (relative_path, _) in enumerate(options):
+        label = "📤 {0}. {1}".format(index + 1, relative_path[:48])
+        buttons.append([Button.inline(label, "uploadsel:{0}:{1}".format(selection_token, index).encode())])
+
+    buttons.extend([
+        [
+            Button.inline("📤 Upload all", "uploadall:{0}".format(selection_token).encode()),
+            Button.inline("🗜️ Zip all", "zipall:{0}".format(selection_token).encode()),
+        ],
+        [
+            Button.inline("🗜️ Zip + delete", "zipdelete:{0}".format(selection_token).encode()),
+            Button.inline("🗑️ Delete all", "deleteall:{0}".format(selection_token).encode()),
+        ],
+        [Button.inline("❌ Cancel", "uploadcancel:{0}".format(selection_token).encode())],
+    ])
+    return buttons
+
+
+def build_zip_parts(selected_files, base_folder, max_zip_bytes=ZIP_UPLOAD_LIMIT_BYTES):
+    timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+    batch_limit = max_zip_bytes - ZIP_SPLIT_SAFETY_BYTES
+    batches = []
+    current_batch = []
+    current_size = 0
+    oversized_files = []
+
+    for relative_path, file_path in selected_files:
+        file_size = get_file_size(file_path)
+        if file_size > max_zip_bytes:
+            oversized_files.append((relative_path, file_size))
+
+        if current_batch and current_size + file_size > batch_limit:
+            batches.append(current_batch)
+            current_batch = []
+            current_size = 0
+
+        current_batch.append((relative_path, file_path, file_size))
+        current_size += file_size
+
+        if file_size > max_zip_bytes:
+            batches.append(current_batch)
+            current_batch = []
+            current_size = 0
+
+    if current_batch:
+        batches.append(current_batch)
+
+    zip_parts = []
+    total_parts = len(batches)
+    for part_index, batch in enumerate(batches, start=1):
+        if total_parts == 1:
+            zip_name = "selected_{0}.zip".format(timestamp)
+        else:
+            zip_name = "selected_{0}_part{1:03d}_of_{2:03d}.zip".format(timestamp, part_index, total_parts)
+        zip_path = path.join(base_folder, zip_name)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
+            used_arcnames = set()
+            for relative_path, file_path, _ in batch:
+                arcname = relative_path.replace(os.sep, "/")
+                if arcname in used_arcnames:
+                    arcname = "{0}_{1}".format(len(used_arcnames) + 1, path.basename(relative_path))
+                used_arcnames.add(arcname)
+                zip_file.write(file_path, arcname=arcname)
+        zip_parts.append((zip_path, [(relative_path, file_path) for relative_path, file_path, _ in batch]))
+
+    return zip_parts, oversized_files
 
 
 async def set_progress(filename, message, received, total):
@@ -313,7 +405,11 @@ def build_selection_prompt(options, include_buttons_hint=True, include_option_li
             ["{0}. {1}".format(index + 1, relative_path) for index, (relative_path, _) in enumerate(options)]
         )
         prompt += "{0}\n\n".format(numbered_options)
+    total_size = sum(get_file_size(file_path) for _, file_path in options)
     prompt += (
+        "Total listed size: {0}. Zip uploads are split at {1} to stay under Telegram limits.\n\n".format(
+            format_size(total_size), format_size(ZIP_UPLOAD_LIMIT_BYTES)
+        ) +
         "Reply with a number like 1 to upload one file, or multiple like 1,2,3.\n"
         "Ranges are supported, for example: 1-6,8-12.\n"
         "Add suffixes:\n"
@@ -324,7 +420,7 @@ def build_selection_prompt(options, include_buttons_hint=True, include_option_li
         "Send 'cancel' to cancel."
     )
     if include_buttons_hint:
-        prompt = "Tap a button for single-file upload, or use text commands.\n\n" + prompt
+        prompt = "Tap a button for quick upload/zip/delete actions, or use text commands.\n\n" + prompt
     return prompt
 
 
@@ -338,6 +434,108 @@ with TelegramClient(getSession(), api_id, api_hash,
     # Flag to control accepting new files
     accepting_files = True
     shutdown_event = asyncio.Event()
+
+    async def upload_zip_parts(event, selected_files, delete_after_upload=False, edit_status=True):
+        zip_parts, oversized_files = build_zip_parts(selected_files, tempFolder)
+        if not zip_parts:
+            message_text = "No files were available to zip."
+            if edit_status:
+                await event.edit(message_text)
+            else:
+                await event.reply(message_text)
+            return
+
+        split_note = ""
+        if len(zip_parts) > 1:
+            split_note = "\nSplit into {0} zip files so each part stays near the {1} limit.".format(
+                len(zip_parts), format_size(ZIP_UPLOAD_LIMIT_BYTES)
+            )
+        if oversized_files:
+            split_note += "\nWarning: these source files are already larger than {0} and may still be rejected by Telegram: {1}".format(
+                format_size(ZIP_UPLOAD_LIMIT_BYTES),
+                ", ".join(["{0} ({1})".format(name, format_size(size)) for name, size in oversized_files])
+            )
+
+        if edit_status:
+            await event.edit("Creating zip upload(s)...{0}".format(split_note))
+        else:
+            await event.reply("Creating zip upload(s)...{0}".format(split_note))
+
+        uploaded_zip_names = []
+        try:
+            for part_index, (zip_path, _) in enumerate(zip_parts, start=1):
+                zip_name = path.basename(zip_path)
+                zip_size = get_file_size(zip_path)
+                status = "Uploading {0}/{1}: {2} ({3}) ...".format(
+                    part_index, len(zip_parts), zip_name, format_size(zip_size)
+                )
+                if edit_status:
+                    await event.edit(status)
+                else:
+                    await event.reply(status)
+                await client.send_file(
+                    peerChannel,
+                    zip_path,
+                    caption="Requested zip upload: {0}".format(zip_name)
+                )
+                uploaded_zip_names.append(zip_name)
+        finally:
+            for zip_path, _ in zip_parts:
+                if path.exists(zip_path):
+                    os.truncate(zip_path, 0)
+                    os.remove(zip_path)
+
+        if delete_after_upload:
+            for _, file_path in selected_files:
+                delete_local_file(file_path)
+
+        final_message = "Uploaded zip file(s):\n{0}".format("\n".join(uploaded_zip_names))
+        if delete_after_upload:
+            final_message += "\nDeleted selected local files."
+        if edit_status:
+            await event.edit(final_message)
+        else:
+            await event.reply(final_message)
+
+    async def upload_selected_files(event, selected_files, delete_after_upload=False, edit_status=True):
+        for index, (relative_path, file_path) in enumerate(selected_files, start=1):
+            status = "Uploading {0}/{1}: {2} ({3}) ...".format(
+                index, len(selected_files), path.basename(file_path), format_size(get_file_size(file_path))
+            )
+            if edit_status:
+                await event.edit(status)
+            else:
+                await event.reply(status)
+            await client.send_file(
+                peerChannel,
+                file_path,
+                caption="Requested upload: {0}".format(path.basename(file_path))
+            )
+            if delete_after_upload:
+                delete_local_file(file_path)
+
+        final_message = "Uploaded selected file(s)."
+        if delete_after_upload:
+            final_message += " Deleted local copies."
+        if edit_status:
+            await event.edit(final_message)
+        else:
+            await event.reply(final_message)
+
+    def clear_selection(token, chat_id):
+        pending_upload_options.pop(token, None)
+        pending_upload_text_options.pop(chat_id, None)
+
+    async def reject_missing_selection(event, token, options):
+        missing_files = get_missing_files(options)
+        if not missing_files:
+            return False
+        clear_selection(token, event.chat_id)
+        await event.answer("Some files no longer exist. Please search again.", alert=True)
+        await event.edit("Some selected files no longer exist:\n{0}\nPlease search again.".format(
+            "\n".join(missing_files)
+        ))
+        return True
 
 
     # Handler for button clicks
@@ -382,11 +580,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                 selection_token = getRandomId(8)
                 pending_upload_options[selection_token] = latest_options
                 pending_upload_text_options[event.chat_id] = latest_options
-                buttons = [
-                    [Button.inline(relative_path[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
-                    for index, (relative_path, _) in enumerate(latest_options)
-                ]
-                buttons.append([Button.inline("Cancel", "uploadcancel:{0}".format(selection_token).encode())])
+                buttons = build_selection_buttons(selection_token, latest_options)
                 output = "Latest files in {0} (by modified time):\n\n".format(SEARCH_ROOT)
                 output += "\n".join(
                     [
@@ -442,6 +636,54 @@ with TelegramClient(getSession(), api_id, api_hash,
             await event.edit("Uploaded: {0}".format(selected_name))
             pending_upload_options.pop(token, None)
             pending_upload_text_options.pop(event.chat_id, None)
+        elif data.startswith("uploadall:"):
+            _, token = data.split(":", 1)
+            options = pending_upload_options.get(token)
+            if not options:
+                await event.answer("This selection expired. Please search again.", alert=True)
+                return
+            if await reject_missing_selection(event, token, options):
+                return
+            await event.answer("Uploading all selected files")
+            await upload_selected_files(event, options, delete_after_upload=False, edit_status=True)
+            clear_selection(token, event.chat_id)
+        elif data.startswith("zipall:"):
+            _, token = data.split(":", 1)
+            options = pending_upload_options.get(token)
+            if not options:
+                await event.answer("This selection expired. Please search again.", alert=True)
+                return
+            if await reject_missing_selection(event, token, options):
+                return
+            await event.answer("Zipping selected files")
+            await upload_zip_parts(event, options, delete_after_upload=False, edit_status=True)
+            clear_selection(token, event.chat_id)
+        elif data.startswith("zipdelete:"):
+            _, token = data.split(":", 1)
+            options = pending_upload_options.get(token)
+            if not options:
+                await event.answer("This selection expired. Please search again.", alert=True)
+                return
+            if await reject_missing_selection(event, token, options):
+                return
+            await event.answer("Zipping selected files, then deleting")
+            await upload_zip_parts(event, options, delete_after_upload=True, edit_status=True)
+            clear_selection(token, event.chat_id)
+        elif data.startswith("deleteall:"):
+            _, token = data.split(":", 1)
+            options = pending_upload_options.get(token)
+            if not options:
+                await event.answer("This selection expired. Please search again.", alert=True)
+                return
+            if await reject_missing_selection(event, token, options):
+                return
+            await event.answer("Deleting selected files")
+            for _, file_path in options:
+                delete_local_file(file_path)
+            await event.edit("Deleted selected local file(s):\n{0}".format(
+                "\n".join([relative_path for relative_path, _ in options])
+            ))
+            clear_selection(token, event.chat_id)
         elif data.startswith("uploadcancel:"):
             _, token = data.split(":", 1)
             pending_upload_options.pop(token, None)
@@ -482,7 +724,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                             return
 
                         selected_files = [pending_text_options[index] for index in selected_indexes]
-                        missing_files = [relative_path for relative_path, file_path in selected_files if not path.exists(file_path)]
+                        missing_files = get_missing_files(selected_files)
                         if missing_files:
                             await event.reply(
                                 "Some selected files no longer exist:\n{0}\nPlease search again.".format(
@@ -502,44 +744,21 @@ with TelegramClient(getSession(), api_id, api_hash,
                             return
 
                         if selection_action["zip"]:
-                            zip_path = build_zip_path(tempFolder)
-                            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
-                                for relative_path, file_path in selected_files:
-                                    arcname = path.basename(relative_path)
-                                    zip_file.write(file_path, arcname=arcname)
-
-                            await event.reply("Uploading zip {0} ...".format(path.basename(zip_path)))
-                            await client.send_file(
-                                peerChannel,
-                                zip_path,
-                                caption="Requested zip upload: {0}".format(path.basename(zip_path))
+                            await upload_zip_parts(
+                                event,
+                                selected_files,
+                                delete_after_upload=selection_action["delete"],
+                                edit_status=False
                             )
-                            os.truncate(zip_path,0)
-                            os.remove(zip_path)
-
-                            if selection_action["delete"]:
-                                for _, file_path in selected_files:
-                                    delete_local_file(file_path)
-                                await event.reply("Uploaded zip and deleted selected local files.")
-                            else:
-                                await event.reply("Uploaded zip for selected files.")
                             pending_upload_text_options.pop(chat_key, None)
                             return
 
-                        for relative_path, file_path in selected_files:
-                            await event.reply("Uploading {0} ...".format(path.basename(file_path)))
-                            await client.send_file(
-                                peerChannel,
-                                file_path,
-                                caption="Requested upload: {0}".format(path.basename(file_path))
-                            )
-                            if selection_action["delete"]:
-                                delete_local_file(file_path)
-
-                        if selection_action["delete"]:
-                            await event.reply("Uploaded and deleted selected local files.")
-                        else:
-                            await event.reply("Uploaded selected files.")
+                        await upload_selected_files(
+                            event,
+                            selected_files,
+                            delete_after_upload=selection_action["delete"],
+                            edit_status=False
+                        )
                         pending_upload_text_options.pop(chat_key, None)
                         return
 
@@ -574,11 +793,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                         pending_upload_text_options[chat_key] = latest_options
                         selection_token = getRandomId(8)
                         pending_upload_options[selection_token] = latest_options
-                        buttons = [
-                            [Button.inline(relative_path[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
-                            for index, (relative_path, _) in enumerate(latest_options)
-                        ]
-                        buttons.append([Button.inline("Cancel", "uploadcancel:{0}".format(selection_token).encode())])
+                        buttons = build_selection_buttons(selection_token, latest_options)
                         output = "Latest files in {0} (by modified time):\n\n".format(SEARCH_ROOT)
                         output += "\n".join(
                             [
@@ -605,21 +820,12 @@ with TelegramClient(getSession(), api_id, api_hash,
                         selection_token = getRandomId(8)
                         pending_upload_options[selection_token] = matching_files
                         pending_upload_text_options[chat_key] = matching_files
-                        buttons = [
-                            [Button.inline(relative_path[:60], "uploadsel:{0}:{1}".format(selection_token, index).encode())]
-                            for index, (relative_path, _) in enumerate(matching_files)
-                        ]
-                        buttons.append([Button.inline("Cancel", "uploadcancel:{0}".format(selection_token).encode())])
+                        buttons = build_selection_buttons(selection_token, matching_files)
                         output = build_selection_prompt(matching_files)
                         await event.reply(output, buttons=buttons)
                         return
 
-                    # Create buttons for the help message
-                    buttons = [
-                        [Button.inline("End List", b"endlist")],
-                        [Button.inline("Status", b"status"), Button.inline("List Files", b"list"),
-                         Button.inline("Latest Files", b"latest"), Button.inline("Clean Temp", b"clean")]
-                    ]
+                    buttons = build_main_buttons()
 
                     output = build_help_text(command_raw)
                     await event.reply(output, buttons=buttons)
