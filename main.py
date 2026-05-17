@@ -185,7 +185,7 @@ SEARCH_ROOT = "/content/drive/MyDrive/Downs"
 
 def parse_selection_command(command_text):
     normalized = command_text.strip().lower().replace(" ", "")
-    match = re.fullmatch(r"(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)((?:[dzx]){0,3})", normalized)
+    match = re.fullmatch(r"(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)((?:[dzxr]){0,4})", normalized)
     if not match:
         return None, None
 
@@ -756,6 +756,22 @@ with TelegramClient(getSession(), api_id, api_hash,
                                     "\n".join(missing_files)
                                 )
                             )
+                            pending_upload_text_options.pop(chat_key, None)
+                            return
+
+                        if selection_action["zip"] and not selection_action["upload"]:
+                            zip_parts, oversized_files = build_zip_parts(selected_files, tempFolder)
+                            zip_names = [path.basename(zip_path) for zip_path, _ in zip_parts]
+                            delete_local_files([zip_path for zip_path, _ in zip_parts])
+                            delete_local_files([file_path for _, file_path in selected_files])
+                            output = "Created zip file(s) and removed everything locally without uploading:\n{0}".format(
+                                "\n".join(zip_names)
+                            )
+                            if oversized_files:
+                                output += "\nOversized source files (info): {0}".format(
+                                    ", ".join(["{0} ({1})".format(name, format_size(size)) for name, size in oversized_files])
+                                )
+                            await event.reply(output)
                             pending_upload_text_options.pop(chat_key, None)
                             return
 
