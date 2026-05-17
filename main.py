@@ -211,21 +211,30 @@ def parse_selection_command(command_text):
     suffix_chars = set(suffix)
     if len(suffix_chars) != len(suffix):
         return None, None
-    if "x" in suffix_chars and ("d" in suffix_chars or "z" in suffix_chars):
+    if "x" in suffix_chars and ("d" in suffix_chars or "z" in suffix_chars or "r" in suffix_chars):
+        return None, None
+    if "r" in suffix_chars and ("d" in suffix_chars or "z" in suffix_chars):
         return None, None
 
     action = {
-        "upload": "x" not in suffix_chars,
-        "delete": "d" in suffix_chars or "x" in suffix_chars,
-        "zip": "z" in suffix_chars,
+        "upload": "x" not in suffix_chars and "r" not in suffix_chars,
+        "delete": "d" in suffix_chars or "x" in suffix_chars or "r" in suffix_chars,
+        "zip": "z" in suffix_chars or "r" in suffix_chars,
     }
     return selected_indexes, action
 
 
 def delete_local_file(file_path):
+    if not path.exists(file_path):
+        return
     with open(file_path, "wb") as file_handle:
         file_handle.truncate(0)
     os.remove(file_path)
+
+
+def delete_local_files(file_paths):
+    for file_path in file_paths:
+        delete_local_file(file_path)
 
 
 def build_main_buttons():
@@ -271,6 +280,9 @@ def build_selection_buttons(selection_token, options):
         ],
         [
             Button.inline("🗜️ Zip + delete", "zipdelete:{0}".format(selection_token).encode()),
+            Button.inline("📦 Zip+remove only", "zipremove:{0}".format(selection_token).encode()),
+        ],
+        [
             Button.inline("🗑️ Delete all", "deleteall:{0}".format(selection_token).encode()),
         ],
         [Button.inline("❌ Cancel", "uploadcancel:{0}".format(selection_token).encode())],
@@ -481,13 +493,10 @@ with TelegramClient(getSession(), api_id, api_hash,
                 uploaded_zip_names.append(zip_name)
         finally:
             for zip_path, _ in zip_parts:
-                if path.exists(zip_path):
-                    os.truncate(zip_path, 0)
-                    os.remove(zip_path)
+                delete_local_file(zip_path)
 
         if delete_after_upload:
-            for _, file_path in selected_files:
-                delete_local_file(file_path)
+            delete_local_files([file_path for _, file_path in selected_files])
 
         final_message = "Uploaded zip file(s):\n{0}".format("\n".join(uploaded_zip_names))
         if delete_after_upload:
@@ -669,6 +678,23 @@ with TelegramClient(getSession(), api_id, api_hash,
             await event.answer("Zipping selected files, then deleting")
             await upload_zip_parts(event, options, delete_after_upload=True, edit_status=True)
             clear_selection(token, event.chat_id)
+        elif data.startswith("zipremove:"):
+            _, token = data.split(":", 1)
+            options = pending_upload_options.get(token)
+            if not options:
+                await event.answer("This selection expired. Please search again.", alert=True)
+                return
+            if await reject_missing_selection(event, token, options):
+                return
+            await event.answer("Zipping then removing files locally")
+            zip_parts, _ = build_zip_parts(options, tempFolder)
+            zip_names = [path.basename(zip_path) for zip_path, _ in zip_parts]
+            delete_local_files([zip_path for zip_path, _ in zip_parts])
+            delete_local_files([file_path for _, file_path in options])
+            await event.edit("Created zip file(s) then removed zip and source files locally (no upload):\n{0}".format(
+                "\n".join(zip_names)
+            ))
+            clear_selection(token, event.chat_id)
         elif data.startswith("deleteall:"):
             _, token = data.split(":", 1)
             options = pending_upload_options.get(token)
@@ -678,8 +704,7 @@ with TelegramClient(getSession(), api_id, api_hash,
             if await reject_missing_selection(event, token, options):
                 return
             await event.answer("Deleting selected files")
-            for _, file_path in options:
-                delete_local_file(file_path)
+            delete_local_files([file_path for _, file_path in options])
             await event.edit("Deleted selected local file(s):\n{0}".format(
                 "\n".join([relative_path for relative_path, _ in options])
             ))
@@ -717,7 +742,7 @@ with TelegramClient(getSession(), api_id, api_hash,
                     if selected_indexes is not None:
                         if any(index < 0 or index >= len(pending_text_options) for index in selected_indexes):
                             await event.reply(
-                                "Invalid selection. Use numbers between 1 and {0}, optionally with suffix d/x/z.".format(
+                                "Invalid selection. Use numbers between 1 and {0}, optionally with suffix d/x/z/r.".format(
                                     len(pending_text_options)
                                 )
                             )
@@ -735,21 +760,36 @@ with TelegramClient(getSession(), api_id, api_hash,
                             return
 
                         if selection_action["delete"] and not selection_action["upload"]:
-                            for relative_path, file_path in selected_files:
-                                delete_local_file(file_path)
+                            delete_local_files([file_path for _, file_path in selected_files])
                             await event.reply("Deleted local file(s):\n{0}".format(
                                 "\n".join([relative_path for relative_path, _ in selected_files])
                             ))
                             pending_upload_text_options.pop(chat_key, None)
                             return
 
-                        if selection_action["zip"]:
+                        if selection_action["zip"] and selection_action["upload"]:
                             await upload_zip_parts(
                                 event,
                                 selected_files,
                                 delete_after_upload=selection_action["delete"],
                                 edit_status=False
                             )
+                            pending_upload_text_options.pop(chat_key, None)
+                            return
+
+                        if selection_action["zip"] and not selection_action["upload"]:
+                            zip_parts, oversized_files = build_zip_parts(selected_files, tempFolder)
+                            zip_names = [path.basename(zip_path) for zip_path, _ in zip_parts]
+                            delete_local_files([zip_path for zip_path, _ in zip_parts])
+                            delete_local_files([file_path for _, file_path in selected_files])
+                            output = "Created zip file(s) and removed everything locally without uploading:\n{0}".format(
+                                "\n".join(zip_names)
+                            )
+                            if oversized_files:
+                                output += "\nOversized source files (info): {0}".format(
+                                    ", ".join(["{0} ({1})".format(name, format_size(size)) for name, size in oversized_files])
+                                )
+                            await event.reply(output)
                             pending_upload_text_options.pop(chat_key, None)
                             return
 
