@@ -24,6 +24,7 @@ import logging
 from telethon.tl.functions.messages import GetHistoryRequest
 import datetime
 import zipfile
+from youtube_downloader import run_download, list_presets
 
 logging.basicConfig(format='[%(levelname) 5s/%(asctime)s]%(name)s:%(message)s',
                     level=logging.WARNING)
@@ -842,6 +843,25 @@ with TelegramClient(getSession(), api_id, api_hash,
                     # Check if queue is already empty to trigger shutdown
                     if queue.empty() and not in_progress:
                         shutdown_event.set()
+                elif command.startswith(":download"):
+                    parts = command_raw.split()
+                    if len(parts) == 1 or parts[1].lower() in {"help", "list"}:
+                        output = "Usage: :download <preset> [max_downloads]\nAvailable presets:\n{0}".format(list_presets())
+                    else:
+                        preset_name = parts[1].strip()
+                        max_downloads = None
+                        if len(parts) > 2:
+                            try:
+                                max_downloads = int(parts[2])
+                            except ValueError:
+                                await event.reply("max_downloads must be an integer.")
+                                return
+                        await event.reply("Starting yt-dlp job for preset: {0}".format(preset_name))
+                        try:
+                            result = run_download(preset_name, max_downloads=max_downloads)
+                            output = "Download finished for {0}.\n\n{1}".format(preset_name, result)
+                        except Exception as exc:
+                            output = "Download failed for {0}: {1}".format(preset_name, str(exc))
                 elif command == "latest":
                     latest_files = get_latest_files()
                     if latest_files:
